@@ -24,10 +24,44 @@ type SSHSigner struct {
 	signer ssh.Signer
 }
 
+// AgentSigners returns EVERY key currently loaded in the ssh-agent, in agent order.
+//
+// LoadSSHSigner deliberately returns only the FIRST key when no fingerprint is
+// requested, which is right for the signing call sites but wrong for authentication:
+// a developer with several keys in the agent would authenticate with whichever one
+// happens to be first, and the broker would answer 401 "fingerprint … is not a known
+// gitseal user" for a key that has nothing to do with gitseal. The unseal auth
+// resolver enumerates instead, and asks the broker which of them it recognises.
+//
+// Returns an empty slice (not an error) when there is no agent, so the caller can
+// record that as a probe outcome rather than a failure.
+func AgentSigners() ([]ssh.Signer, error) {
+	sock := os.Getenv("SSH_AUTH_SOCK")
+	if sock == "" {
+		return nil, nil
+	}
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		return nil, fmt.Errorf("ssh-agent at %s unreachable: %w", sock, err)
+	}
+	signers, err := agent.NewClient(conn).Signers()
+	if err != nil {
+		return nil, fmt.Errorf("ssh-agent holds no usable keys: %w", err)
+	}
+	return signers, nil
+}
+
 // LoadSSHSigner resolves a signer: prefer the ssh-agent (SSH_AUTH_SOCK) matching
 // the given public-key fingerprint (private key never leaves the agent); else load
 // the private key file at keyPath (must be unencrypted, or use the agent). If
 // wantFingerprint is "", the first agent key (or the keyPath key) is used.
+//
+// Behaviour is UNCHANGED and must stay so: four callers depend on it, and three of
+// them sign rather than authenticate — main.go:738/812/873 (migrate/env) and, most
+// importantly, main.go:1639, which signs bundle sections during `seal`. Those are
+// correct to fail when no agent is present; making them fall back to some key found
+// on disk would write a wrong signer fingerprint into a bundle that is committed to
+// git and then adjudicated by the CI write-authz gate.
 func LoadSSHSigner(keyPath, wantFingerprint string) (*SSHSigner, error) {
 	// 1) ssh-agent
 	if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {

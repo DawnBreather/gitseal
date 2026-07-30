@@ -133,6 +133,17 @@ glab auth login --hostname gitlab.example.com   # or: export GITLAB_TOKEN=glpat-
 #    then run unseal with --auth=pat
 ```
 
+`sealdctl doctor` reports BOTH paths and every location it looked in, and decides its
+exit code last. "SSH ✓, PAT ✗" is **healthy**, not broken — a token is optional and only
+used by `env list` and `seal`'s advisory level check.
+
+> **If `doctor` says "no GitLab token found" on macOS with a version before v0.1.2:**
+> glab writes its config to `~/Library/Application Support/glab-cli/`, not
+> `~/.config/glab-cli/`, and older builds probed only the latter. Worse, they resolved a
+> token *before* considering the SSH path, so an ssh-agent could not rescue it either.
+> Both are fixed from v0.1.2 on; the workaround on an older binary is
+> `XDG_CONFIG_HOME="$HOME/Library/Application Support" sealdctl unseal … --auth=pat`.
+
 Optional env knobs (sensible defaults baked in):
 
 | Var | Default | Meaning |
@@ -140,11 +151,12 @@ Optional env knobs (sensible defaults baked in):
 | `SEALD_BROKER` | `https://seald.example.com` | broker URL |
 | `SEALD_SSH_KEY` | *(ssh-agent)* | explicit SSH key path for challenge-auth |
 | `SEALD_HOST` | `gitlab.example.com` | GitLab host (for the token fallback) |
-| `GITLAB_TOKEN` | *(from glab)* | explicit PAT for the token fallback |
+| `GITLAB_TOKEN` | *(from glab)* | explicit PAT for the token fallback (also `GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN`; else glab's own config or keyring) |
 
 ## Setup (developer)
 
-There's no per-developer setup beyond installing the CLI and `glab auth login`.
+There's no per-developer setup beyond installing the CLI and having either an SSH key in
+your agent (already on your GitLab profile) or `glab auth login`.
 The repo you're working in must already contain a `.seald/repo.yaml` (your DevOps
 team adds this once when [onboarding the repo](#setup-bootstrap-keys--onboard-repos)).
 Check with:

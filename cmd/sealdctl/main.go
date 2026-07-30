@@ -4,23 +4,34 @@
 // driven by --svc/--env:
 //
 //	sealdctl seal    --svc SVC --from f.env     (offline; encrypts to the repo pubkey)
-//	sealdctl unseal  --svc SVC --env ENV        (calls the broker with your glab PAT)
-//	sealdctl doctor                             (checks PAT + repo config)
+//	sealdctl unseal  --svc SVC --env ENV        (SSH challenge-auth, else a PAT)
+//	sealdctl doctor                             (reports both auth paths + repo config)
 //
 // A flat, single-environment mode (--name/--value/--out) is also supported. Other
 // subcommands: reseal, verify, verify-keys, tree, env, migrate-v3, migrate-v4,
 // migrate-env, materialize, admin. Run `sealdctl <cmd> -h` for flags.
 //
+// Authentication for `unseal` prefers SSH challenge-auth: agent-backed,
+// non-replayable, and needing no long-lived token on the laptop. A GitLab PAT is the
+// fallback. `--auth=ssh|pat|auto` forces the choice; see internal/client/unsealauth.go,
+// which owns it. NOTE for anyone updating these lines: they used to say "calls the
+// broker with your glab PAT", which was wrong in a way that cost a developer a day —
+// the SSH path takes no token, and documentation asserting otherwise is why nobody
+// looked for it.
+//
 // Config (env, with defaults):
 //
 //	SEALD_BROKER   broker base URL (default https://seald.example.com)
 //	SEALD_HOST     GitLab host for PAT resolution (default gitlab.example.com)
-//	GITLAB_TOKEN   optional explicit PAT (else glab is consulted)
+//	SEALD_SSH_KEY  optional on-disk SSH key when no agent is running
+//	GITLAB_TOKEN   optional explicit PAT (also GITLAB_ACCESS_TOKEN, OAUTH_TOKEN;
+//	               else glab's own config/keyring is consulted)
 package main
 
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1808,10 +1819,8 @@ func cmdUnseal(args []string) {
 	if err != nil {
 		fail("%v", err)
 	}
-	token, _, err := client.ResolvePAT(env("SEALD_HOST", defaultHost), "")
-	if err != nil {
-		fail("%v", err)
-	}
+	// NO credential is resolved here. emitUnsealed owns that decision, because it is
+	// the only code that knows which transport will be used — see its doc comment.
 	broker := env("SEALD_BROKER", defaultBroker)
 
 	// ciphertext source: a SealedBundle file (--bundle) OR the .sealed/*.json
@@ -1872,7 +1881,7 @@ func cmdUnseal(args []string) {
 
 	// The flat path handles v1 flat files + --bundle (numeric project_id identity);
 	// v4 per-env bundles always go through the selector path (cmdUnsealV2).
-	emitUnsealed(flags, rest, broker, token, client.UnsealTarget{ProjectID: projectID}, names, cipherFor, name, all || bundlePath != "")
+	emitUnsealed(flags, rest, broker, client.UnsealTarget{ProjectID: projectID}, names, cipherFor, name, all || bundlePath != "")
 }
 
 // emitUnsealed is the shared broker-unseal-then-render tail used by both the flat
@@ -1884,21 +1893,30 @@ func cmdUnseal(args []string) {
 // secret name for scalar default output; `forceMulti` marks a multi-secret run
 // even if only one name resolved. The broker POST and its inputs are byte-
 // identical to the pre-refactor path.
-func emitUnsealed(flags map[string]string, rest []string, broker, token string, target client.UnsealTarget,
+// This is the ONE place `unseal` decides how to authenticate, and it acquires only the
+// credential that decision selected. It used to take a `token` parameter that both
+// callers resolved in their prologue — before this function decided it preferred the
+// transport that takes no token — so a developer with an ssh-agent and no PAT was
+// refused by a gate for a credential the run would never use. Auth is now resolved
+// here, once, via client.ResolveUnsealAuth.
+func emitUnsealed(flags map[string]string, rest []string, broker string, target client.UnsealTarget,
 	names []string, cipherFor map[string][]byte, singleName string, forceMulti bool) {
 
-	// Prefer SSH challenge-auth: non-replayable, tokenless, agent-backed.
-	// Resolve a signer from the ssh-agent or SEALD_SSH_KEY; if none, fall back to
-	// the PAT path (migration). --auth=pat forces PAT; --auth=ssh requires a signer.
-	var signer *client.SSHSigner
-	authMode := flags["auth"]
-	if authMode != "pat" {
-		s, err := client.LoadSSHSigner(env("SEALD_SSH_KEY", ""), "")
-		if err == nil {
-			signer = s
-		} else if authMode == "ssh" {
-			fail("--auth=ssh: no usable SSH signer (start ssh-agent or set SEALD_SSH_KEY): %v", err)
-		}
+	mode, err := client.ParseAuthMode(flags["auth"])
+	if err != nil {
+		fail("%v", err)
+	}
+	// unseal is the one signing-capable command that ignored --key: the migrate/env
+	// paths pass flags["key"] to LoadSSHSigner while this path passed "".
+	auth, err := client.ResolveUnsealAuth(mode, env("SEALD_HOST", defaultHost),
+		env("SEALD_SSH_KEY", flags["key"]), broker, client.RealAuthEnv(broker))
+	if err != nil {
+		fail("%v", err)
+	}
+	signer, token := auth.Signer, auth.Token
+	if mode == client.AuthAuto && auth.Mode == client.AuthPAT {
+		fmt.Fprintf(os.Stderr, "sealdctl: using a long-lived GitLab PAT (source: %s); "+
+			"SSH challenge-auth is preferred — ssh-add the key that is on your GitLab profile\n", auth.Source)
 	}
 
 	secrets := make(map[string]string, len(names))
@@ -2108,10 +2126,9 @@ func cmdUnsealV2(flags map[string]string, rest []string) {
 		}
 	}
 
-	token, _, err := client.ResolvePAT(env("SEALD_HOST", defaultHost), "")
-	if err != nil {
-		fail("%v", err)
-	}
+	// This is the line the incident hit: `unseal --svc SVC --env ENV` resolved a PAT
+	// here and exited, ~11 lines before emitUnsealed would have preferred SSH.
+	// Credential selection now belongs to emitUnsealed alone.
 	broker := env("SEALD_BROKER", defaultBroker)
 
 	single := ""
@@ -2119,7 +2136,7 @@ func cmdUnsealV2(flags map[string]string, rest []string) {
 		single = names[0]
 	}
 	target := unsealTargetFor(bdl.Version, projectID, rc.Recipient)
-	emitUnsealed(flags, rest, broker, token, target, names, cipherFor, single, allEnvs || len(names) > 1)
+	emitUnsealed(flags, rest, broker, target, names, cipherFor, single, allEnvs || len(names) > 1)
 }
 
 func writeEnvFile(path string, order []string, secrets map[string]string) {
@@ -2135,19 +2152,69 @@ func writeEnvFile(path string, order []string, secrets map[string]string) {
 	}
 }
 
+// cmdDoctor reports; it does not demand. Its first statement used to be a PAT
+// resolution that exited on failure, so the designated diagnostic died of the very
+// condition it existed to explain — and it said nothing about SSH at all, which is why
+// a developer who had SSH keys and no PAT could not self-serve. It now builds the whole
+// picture first, prints every row, and decides the exit code LAST.
+//
+// "SSH present, no PAT" is HEALTHY and must not read as broken: that is the state SSH
+// challenge-auth wants, and a diagnostic that cries wolf about it generates the next
+// support request.
 func cmdDoctor() {
 	host := env("SEALD_HOST", defaultHost)
-	token, src, err := client.ResolvePAT(host, "")
-	if err != nil {
-		fail("PAT: %v", err)
+	broker := env("SEALD_BROKER", defaultBroker)
+	mode, merr := client.ParseAuthMode(authFlagOf(os.Args))
+	if merr != nil {
+		mode = client.AuthAuto
 	}
-	fmt.Printf("✓ GitLab PAT resolved (source: %s, %d chars)\n", src, len(token))
+
+	fmt.Printf("auth for %s\n", host)
+	auth, aerr := client.ResolveUnsealAuth(mode, host, env("SEALD_SSH_KEY", ""), broker, client.RealAuthEnv(broker))
+	if aerr != nil {
+		// Not fatal here: print the ledger the resolver actually collected, keep going,
+		// and exit non-zero at the very end.
+		var nc *client.NoCredentialError
+		if errors.As(aerr, &nc) {
+			fmt.Print(nc.Diag.Report())
+			fmt.Println("✗ no usable credential for unseal")
+		} else {
+			fmt.Printf("✗ %v\n", aerr)
+		}
+	} else {
+		fmt.Print(auth.Diag.Report())
+		switch auth.Mode {
+		case client.AuthSSH:
+			fmt.Printf("✓ unseal will use SSH challenge-auth (no token needed) — %s\n", auth.Source)
+			fmt.Println("  A PAT is optional. It is only used by `env list` and `seal`'s advisory level check.")
+		case client.AuthPAT:
+			fmt.Printf("✓ unseal will use a GitLab PAT (source: %s, %d chars)\n", auth.Source, len(auth.Token))
+			fmt.Println("  SSH challenge-auth is preferred: ssh-add the key on your GitLab profile.")
+		}
+	}
+
 	if rc, err := client.LoadRepoConfig("."); err == nil {
 		fmt.Printf("✓ repo config: project_id=%d recipient=%s\n", rc.ProjectID, rc.Recipient)
 	} else {
 		fmt.Printf("• no .seald/repo.yaml here (run from a sealed repo): %v\n", err)
 	}
-	fmt.Printf("• broker: %s\n", env("SEALD_BROKER", defaultBroker))
+	fmt.Printf("• broker: %s\n", broker)
+	if aerr != nil {
+		os.Exit(1)
+	}
+}
+
+// authFlagOf extracts --auth from argv for doctor, which takes no flag map of its own.
+func authFlagOf(args []string) string {
+	for i, a := range args {
+		if a == "--auth" && i+1 < len(args) {
+			return args[i+1]
+		}
+		if v, ok := strings.CutPrefix(a, "--auth="); ok {
+			return v
+		}
+	}
+	return ""
 }
 
 func shellQuote(s string) string {
