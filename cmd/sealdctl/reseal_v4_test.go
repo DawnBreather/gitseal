@@ -37,3 +37,27 @@ env_cluster map (none found)". Use resolveRC(".").`, fn)
 		}
 	}
 }
+
+// The CLI seal/reseal path must ONLY emit v4. The legacy v3 emitters
+// (SealBundleV2 / SignBundleFile) still exist as internal builders that tests use
+// to construct v2/v3 fixtures for the read + migrate escape hatch — but the TOOL
+// must never call them, or `seal` silently writes a deprecated format again (the
+// footgun this cutover removes). cmdSealV2 emits v4 via SealBundleV4 +
+// SignBundleFileV4 exclusively; a repo that isn't on v4 is refused, not downgraded.
+func TestCLIEmitsV4Only(t *testing.T) {
+	body := funcBody(t, "cmdSealV2")
+	for _, legacy := range []string{"SealBundleV2(", "SignBundleFile("} {
+		if strings.Contains(body, legacy) {
+			t.Errorf(`cmdSealV2 calls the legacy v3 emitter %s.
+
+The CLI must emit v4 only (SealBundleV4 + SignBundleFileV4). Emitting v3 from the
+tool is the deprecated-format footgun the fleet cutover removed; a non-v4 repo
+must be refused with a migrate-v4 pointer, never silently written as v3.`, legacy)
+		}
+	}
+	for _, want := range []string{"SealBundleV4(", "SignBundleFileV4("} {
+		if !strings.Contains(body, want) {
+			t.Errorf("cmdSealV2 does not call %s — the CLI emit path must produce v4", want)
+		}
+	}
+}

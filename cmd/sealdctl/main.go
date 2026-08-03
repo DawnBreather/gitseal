@@ -8,7 +8,7 @@
 //	sealdctl doctor                             (reports both auth paths + repo config)
 //
 // A flat, single-environment mode (--name/--value/--out) is also supported. Other
-// subcommands: reseal, verify, verify-keys, tree, env, migrate-v3, migrate-v4,
+// subcommands: reseal, verify, verify-keys, tree, env, migrate-v4,
 // migrate-env, materialize, admin. Run `sealdctl <cmd> -h` for flags.
 //
 // Authentication for `unseal` prefers SSH challenge-auth: agent-backed,
@@ -79,8 +79,6 @@ func main() {
 		cmdTree(os.Args[2:])
 	case "env":
 		cmdEnv(os.Args[2:])
-	case "migrate-v3":
-		cmdMigrateV3(os.Args[2:])
 	case "migrate-v4":
 		cmdMigrateV4(os.Args[2:])
 	case "migrate-env":
@@ -724,69 +722,6 @@ func cmdTree(args []string) {
 	}
 }
 
-// cmdMigrateV3 transitions v2 bundles to the normalized, signed v3 format
-// in place. It is a STRUCTURAL transform + signature — it never
-// decrypts, so a migrated bundle materializes to the identical plaintext:
-//
-//	sealdctl migrate-v3 --svc auth     # one service
-//	sealdctl migrate-v3 --all          # every .sealed/*.app.json
-//
-// project_id comes from .seald/repo.yaml; the signer is the caller's SSH key
-// (agent via SSH_AUTH_SOCK, or --key / SEALD_SSH_KEY). The signer must be a
-// registered gitseal user with live level >= each env's min for the result to
-// pass `verify --authz` — but signing itself is offline (no broker call).
-func cmdMigrateV3(args []string) {
-	flags, _ := parseFlags(args)
-
-	rc, err := client.LoadRepoConfig(".")
-	if err != nil {
-		fail("migrate-v3: read .seald/repo.yaml: %v", err)
-	}
-	if rc.ProjectID <= 0 {
-		fail("migrate-v3: .seald/repo.yaml has no project_id")
-	}
-
-	var paths []string
-	if svc := flags["svc"]; svc != "" {
-		paths = []string{filepath.Join(".sealed", svc+".app.json")}
-	} else if flags["all"] == "true" {
-		p, _ := filepath.Glob(filepath.Join(".sealed", "*.app.json"))
-		sort.Strings(p)
-		paths = p
-	} else {
-		fail("migrate-v3 requires --svc NAME or --all")
-	}
-	if len(paths) == 0 {
-		fail("no bundles found under .sealed/*.app.json")
-	}
-
-	signer, err := client.LoadSSHSigner(env("SEALD_SSH_KEY", flags["key"]), "")
-	if err != nil {
-		fail("migrate-v3: no ssh signer (start ssh-agent or pass --key): %v", err)
-	}
-
-	migrated, skipped, failed := 0, 0, 0
-	for _, p := range paths {
-		res, err := client.MigrateBundleToV3(p, rc.ProjectID, signer)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "✗ %s: %v\n", p, err)
-			failed++
-			continue
-		}
-		if res.FromVersion == client.BundleVersionV3 {
-			skipped++ // already v3 — re-signed
-		} else {
-			migrated++
-		}
-		fmt.Printf("✓ %s: %s → v3, signed %v by %s\n",
-			p, res.FromVersion, res.EnvsSigned, res.Fingerprint)
-	}
-	fmt.Printf("migrate-v3: %d migrated, %d re-signed(v3), %d failed → project %d\n",
-		migrated, skipped, failed, rc.ProjectID)
-	if failed > 0 {
-		os.Exit(1)
-	}
-}
 
 // cmdMigrateV4 re-seals v2/v3 bundles to v4, where the project PUBKEY
 // (recipient) is the embedded anti-splice discriminator instead of the numeric
@@ -795,8 +730,8 @@ func cmdMigrateV3(args []string) {
 //	sealdctl migrate-v4 --human-key <path> --svc auth
 //	sealdctl migrate-v4 --human-key <path> --all
 //
-// Unlike migrate-v3 (offline struct transform), this DECRYPTS + RE-ENCRYPTS, so it
-// needs the repo's HUMAN PRIVATE KEY (--human-key file, or SEALD_HUMAN_KEY; "-" =
+// This DECRYPTS + RE-ENCRYPTS (the v4 envelope embeds a different discriminator),
+// so it needs the repo's HUMAN PRIVATE KEY (--human-key file, or SEALD_HUMAN_KEY; "-" =
 // stdin) — extract it from the broker's out-of-band keystore Secret for the
 // migration, then discard it. clusters/env_cluster/recipient come from repo.yaml;
 // the SSH signer (agent / SEALD_SSH_KEY / --key) re-signs each section. Plaintext
@@ -1622,38 +1557,34 @@ func cmdSealV2(args []string, flags map[string]string, rc *client.RepoConfig, re
 		fail("%v", err)
 	}
 
-	// v4 (current) vs legacy v3 routing. A v4 repo carries per-env
-	// recipients (from the registry snapshot) and NO legacy cluster map;
-	// its .seald/repo.yaml is `recipient:` only, so there is no numeric project_id
-	// to embed. Seal such a repo DIRECTLY as v4 (SealMultiV4 embeds the project
-	// pubkey as the discriminator) — a fresh seal holds the plaintext, so this needs
-	// no private key and no `migrate-v4` round-trip. Only a legacy self-contained
-	// repo (clusters + numeric project_id in repo.yaml) still emits v3.
-	isV4 := len(rc.EnvRecipient) > 0 && len(rc.Clusters) == 0
-	var diffs map[string]client.NameDiff
-	if isV4 {
-		diffs, err = client.SealBundleV4(out, rc.Recipient, rc.EnvRecipient, level, resolved)
-	} else {
-		diffs, err = client.SealBundleV2(out, rc.Recipient, rc.Clusters, rc.EnvCluster, rc.ProjectID, level, resolved)
+	// seal/reseal ALWAYS emit v4 (the only supported format). A v4 repo carries
+	// per-env recipients (resolved from the registry snapshot) and no legacy cluster
+	// map; its .seald/repo.yaml is `recipient:` only. SealMultiV4 embeds the project
+	// pubkey as the anti-splice discriminator — a fresh seal holds the plaintext, so
+	// this needs no private key. The legacy v3 emit path is GONE: the tool never
+	// writes a deprecated format. A repo that still resolves to the legacy shape (a
+	// numeric-project_id repo.yaml with clusters, and no per-env recipient in the
+	// registry) is not yet onboarded to v4 — refuse rather than silently emit v3,
+	// and point at the one-shot fix.
+	if len(rc.EnvRecipient) == 0 {
+		fail("%s: this repo has no per-env recipients in the registry snapshot — it is not on the v4 format.\n"+
+			"  A v4 repo.yaml is `recipient:` only, with per-env keys minted by the broker.\n"+
+			"  Onboard it (sealdctl admin onboard) or migrate existing bundles (sealdctl migrate-v4 --all),\n"+
+			"  then seal again. The tool no longer emits the deprecated v3 format.", verb)
 	}
+	diffs, err := client.SealBundleV4(out, rc.Recipient, rc.EnvRecipient, level, resolved)
 	if err != nil {
 		fail("%v", err)
 	}
 
-	// Sign each env section (attribution): who sealed it. Uses the ssh-agent
-	// or SEALD_SSH_KEY. Absent a signer, warn — the CI verify --authz gate will
-	// REJECT an unsigned section, so an unsigned seal won't land in prod. --no-sign
-	// skips (e.g. an automated staging bump before the signer is wired). v4 signs over
-	// the pubkey-bound canonical bytes; v3 over the numeric project_id.
+	// Sign each env section (attribution): who sealed it, over the v4 pubkey-bound
+	// canonical bytes. Uses the ssh-agent or SEALD_SSH_KEY. Absent a signer, warn —
+	// the CI verify --authz gate REJECTS an unsigned section, so an unsigned seal
+	// won't land in prod. --no-sign skips (e.g. an automated staging bump before the
+	// signer is wired).
 	if flags["no-sign"] != "true" {
 		if signer, serr := client.LoadSSHSigner(env("SEALD_SSH_KEY", ""), ""); serr == nil {
-			var fp string
-			var e error
-			if isV4 {
-				fp, e = client.SignBundleFileV4(out, rc.Recipient, signer)
-			} else {
-				fp, e = client.SignBundleFile(out, rc.ProjectID, signer)
-			}
+			fp, e := client.SignBundleFileV4(out, rc.Recipient, signer)
 			if e != nil {
 				fail("sign sections: %v", e)
 			}
