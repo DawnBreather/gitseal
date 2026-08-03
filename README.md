@@ -271,6 +271,37 @@ sealdctl unseal --bundle .sealed/prod.json --all [--format env|json] [--out .env
 
 ---
 
+## Bundle formats (v4 is current; v1–v3 are deprecated)
+
+`seal` writes the **current** format automatically — you never choose a version.
+The older on-disk formats still **read** (so nothing breaks mid-migration), but they
+are **deprecated** and `verify` will tell you so.
+
+| Version | Status | Shape |
+|---|---|---|
+| **v4** | **current** | per-env sections; the project **pubkey** is the sole identity (`.seald/repo.yaml` is `recipient:` only) |
+| v3 | deprecated | per-env sections, normalized, numeric `project_id` discriminator |
+| v2 | deprecated | per-env sections + a recipients registry + cluster labels |
+| v1 | deprecated | flat `{recipient, entries}`, no per-env sections |
+
+- `sealdctl verify` — a deprecated bundle passes its structural checks but prints a
+  **deprecation warning** (exit 0), so wiring `verify` into CI never reds the pipeline
+  on a not-yet-migrated bundle.
+- `sealdctl verify --strict` — a deprecated format is a **hard violation** (exit
+  non-zero). Use this once your fleet has cut over to v4.
+
+**Migrate a legacy bundle to v4:**
+
+```bash
+sealdctl migrate-v4 --all          # per-env bundle (v2/v3) → v4, in place
+sealdctl seal --svc <name> ...     # a v1 flat bundle has no per-env sections: re-seal it
+```
+
+`migrate-v4` preserves plaintext (it re-seals the same values), and `verify --strict`
+goes green once every bundle is v4.
+
+---
+
 # 🛠️ DevOps guide
 
 Deploy and operate the broker, manage keys, onboard repos, handle offboarding.

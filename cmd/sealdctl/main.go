@@ -1706,7 +1706,13 @@ func cmdReseal(args []string) {
 			"  verbatim (no churn), so editing its value alone ships the OLD value.\n" +
 			"  shortcut: reseal --svc NAME --rotate KEY --from base.env  (strips KEY first, then reseals it fresh)")
 	}
-	rc, err := client.LoadRepoConfig(".")
+	// resolveRC (not raw client.LoadRepoConfig): reseal fans a change out per-env
+	// via cmdSealV2, which needs each env's recipient/cluster map. On a v4 repo
+	// (ADR-030) that map lives in the broker registry snapshot, not the collapsed
+	// recipient-only .seald/repo.yaml — so resolve through the snapshot exactly as
+	// cmdSeal does, or reseal dead-ends on "needs a v2 repo.yaml with an
+	// env_cluster map" for every v4 repo.
+	rc, err := resolveRC(".")
 	if err != nil {
 		fail("%v", err)
 	}

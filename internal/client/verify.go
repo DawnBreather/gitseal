@@ -27,26 +27,33 @@ func (r VerifyResult) OK() bool { return len(r.Violations) == 0 }
 // is gitseal's decrypt-free CI tripwire (mandatory gate #1): it never needs a
 // private key.
 //
-// For a v2 bundle it asserts:
+// v4 (ADR-030) is the CURRENT format and the only one that passes clean. The
+// legacy formats (v1/v2/v3) are DEPRECATED: a well-formed one still runs its
+// structural checks, but it earns a deprecation notice — an advisory Warning in
+// the migration window (non-strict), a hard Violation under --strict — so CI can
+// flag un-migrated bundles without reding the pipeline until the fleet cuts over.
+//
+// Version dispatch is a single switch keyed on b.Version, and every per-env
+// version shares ONE structural checker (verifyNormalizedSections for v3/v4,
+// verifyV2Registry for v2). Adding a version cannot leave a stale `== V3` behind
+// that silently drops the current format into the legacy bucket — which is
+// exactly the hole that let `verify --strict` reject every v4 bundle as an
+// un-migrated v1 before this switch existed.
+//
+// For a v3/v4 bundle the normalized checks are:
 //  1. every env declared in rc.EnvCluster is present in b.Envs (a missing env
 //     means the bundle stopped covering an env the repo still ships).
-//  2. every b.Envs[env].Cluster equals rc.EnvCluster[env] (the section's declared
-//     cluster matches the repo registry).
-//  3. every entry ciphertext in every env section has EXACTLY 2 recipient
-//     stanzas ([human, that env's one cluster]). Any other count is a violation
-//     naming svc/env/key — count==3 catches the FORBIDDEN cross-cluster
-//     over-seal [human, G, S].
-//  4. b.Recipients contains "human" (equal to rc.Recipient) and every cluster
-//     that this bundle's env sections reference (with the recipient matching
-//     rc.Clusters where the repo also declares it).
+//  2. no env section carries a cluster label (normalized — env→cluster lives in
+//     the registry, not the file).
+//  3. every entry ciphertext has EXACTLY 2 recipient stanzas ([human, that env's
+//     one cluster]). count==3 catches the FORBIDDEN cross-cluster over-seal.
 //
-// For a v1 (flat) bundle the treatment depends on strict:
-//   - non-strict (migration window): the bundle is reported as a single WARNING
-//     ("v1 bundle not yet migrated to v2") and NO violation — verify passes
-//     (exit 0) so CI can flag un-migrated bundles without reding the pipeline.
-//     A v1 bundle carries no v2 structure to inspect, so nothing else is checked.
-//   - strict (post-migration): v1 is a HARD violation and the bundle is
-//     otherwise not inspected.
+// For a v2 bundle the (deprecated) registry checks additionally assert the
+// recipients registry (human + referenced clusters) and per-env cluster labels.
+//
+// A v1 (flat) bundle carries no per-env structure to inspect: it gets only the
+// deprecation notice (advisory / strict as above). A v1 bundle cannot be
+// migrate-v4'd in place — it must be re-sealed — so its notice says so.
 //
 // L1 RESIDUAL — what verify CANNOT catch: age does not expose the recipient's
 // long-term age1… pubkey on the wire (lessons.md L1), so from a ciphertext alone
@@ -62,52 +69,76 @@ func (r VerifyResult) OK() bool { return len(r.Violations) == 0 }
 func VerifyBundle(b *SealedBundle, rc *RepoConfig, strict bool) VerifyResult {
 	var res VerifyResult
 
-	// v3 (normalized): no recipients registry, no cluster label — those
-	// moved to the registry. Decrypt-free checks that still apply: every declared
-	// env present + every entry has exactly 2 recipient stanzas [human, cluster].
-	// The env→cluster/recipient MATCH is a registry-time check now, not here.
-	if b.Version == BundleVersionV3 {
-		for _, env := range sortedKeys(rc.EnvCluster) {
-			if _, ok := b.Envs[env]; !ok {
-				res.Violations = append(res.Violations, fmt.Sprintf("env %q declared in repo.yaml env_cluster is missing from the bundle", env))
-			}
-		}
-		for _, env := range sortedKeys(b.Envs) {
-			sec := b.Envs[env]
-			if sec.Cluster != "" {
-				res.Violations = append(res.Violations, fmt.Sprintf("env %q: v3 bundle must not carry a cluster label (normalized)", env))
-			}
-			for _, name := range sortedKeys(sec.Entries) {
-				ct := b.EnvCiphertext(env, name)
-				if ct == nil {
-					res.Violations = append(res.Violations, fmt.Sprintf("%s/%s: unreadable (bad base64) entry", env, name))
-					continue
-				}
-				n, err := crypto.RecipientStanzaCount(ct)
-				if err != nil {
-					res.Violations = append(res.Violations, fmt.Sprintf("%s/%s: not a valid age ciphertext: %v", env, name, err))
-					continue
-				}
-				if n != 2 {
-					res.Violations = append(res.Violations, fmt.Sprintf("%s/%s: %d recipient stanzas, want 2 [human, cluster]", env, name, n))
-				}
-			}
-		}
-		return res
+	switch b.Version {
+	case BundleVersionV4:
+		// current, normalized — the only clean-passing format. No deprecation.
+		verifyNormalizedSections(b, rc, &res)
+
+	case BundleVersionV3:
+		// normalized like v4, but a DEPRECATED format: run the same structural
+		// checks, then record the deprecation notice.
+		verifyNormalizedSections(b, rc, &res)
+		legacyVersionNotice(b.Version, false, strict, &res)
+
+	case BundleVersionV2:
+		// per-env with a recipients registry + cluster labels — DEPRECATED.
+		verifyV2Registry(b, rc, &res)
+		legacyVersionNotice(b.Version, false, strict, &res)
+
+	default:
+		// v1 (flat) or unversioned legacy: no per-env structure to inspect, and
+		// no in-place migrate-v4 (a flat bundle must be re-sealed).
+		legacyVersionNotice(b.Version, true, strict, &res)
 	}
 
-	// v1 (flat) or unversioned legacy bundle.
-	if b.Version != BundleVersionV2 {
-		if strict {
-			res.Violations = append(res.Violations,
-				fmt.Sprintf("v1 bundle not yet migrated to v2/v3 (strict): version=%q", b.Version))
-		} else {
-			res.Warnings = append(res.Warnings,
-				fmt.Sprintf("v1 bundle not yet migrated to v2/v3: version=%q (advisory)", b.Version))
-		}
-		return res
-	}
+	return res
+}
 
+// legacyVersionNotice records that a bundle uses a DEPRECATED format (v1/v2/v3;
+// v4 is current). Non-strict → an advisory Warning so CI does not red on a
+// not-yet-migrated bundle; --strict → a hard Violation. The message always names
+// the version and the word "deprecated" so a human sees which format to leave and
+// how. flat=true (v1) reseal instead of migrate-v4, since a flat bundle has no
+// per-env sections to normalize.
+func legacyVersionNotice(version string, flat, strict bool, res *VerifyResult) {
+	how := "migrate to v4 (sealdctl migrate-v4)"
+	if flat {
+		how = "re-seal to v4 (sealdctl seal)"
+	}
+	if strict {
+		res.Violations = append(res.Violations,
+			fmt.Sprintf("%s bundle format is deprecated (strict): version=%q, %s", version, version, how))
+	} else {
+		res.Warnings = append(res.Warnings,
+			fmt.Sprintf("%s bundle format is deprecated: version=%q, %s (advisory)", version, version, how))
+	}
+}
+
+// verifyNormalizedSections runs the decrypt-free structural checks shared by
+// every normalized per-env bundle (v3 and v4): every declared env present, no
+// stray cluster label, and every entry sealed to EXACTLY 2 recipient stanzas
+// [human, that env's cluster]. The env→cluster/recipient MATCH is a registry-time
+// check, not here. This is the single checker both v3 and v4 funnel through, so
+// the current format can never diverge from the legacy-normalized one by accident.
+func verifyNormalizedSections(b *SealedBundle, rc *RepoConfig, res *VerifyResult) {
+	for _, env := range sortedKeys(rc.EnvCluster) {
+		if _, ok := b.Envs[env]; !ok {
+			res.Violations = append(res.Violations, fmt.Sprintf("env %q declared in repo.yaml env_cluster is missing from the bundle", env))
+		}
+	}
+	for _, env := range sortedKeys(b.Envs) {
+		sec := b.Envs[env]
+		if sec.Cluster != "" {
+			res.Violations = append(res.Violations, fmt.Sprintf("env %q: normalized bundle must not carry a cluster label", env))
+		}
+		checkStanzaCounts(b, env, sec, res)
+	}
+}
+
+// verifyV2Registry runs the (deprecated) v2 checks: the recipients registry
+// (human + referenced clusters must match the repo) plus per-env cluster labels,
+// on top of the shared stanza-count check.
+func verifyV2Registry(b *SealedBundle, rc *RepoConfig, res *VerifyResult) {
 	// (4a) human recipient must be present and match the repo's human recipient.
 	if h, ok := b.Recipients["human"]; !ok {
 		res.Violations = append(res.Violations, "recipients registry is missing the \"human\" key")
@@ -145,25 +176,29 @@ func VerifyBundle(b *SealedBundle, rc *RepoConfig, strict bool) VerifyResult {
 			}
 		}
 
-		// (3) every entry must have EXACTLY 2 recipient stanzas.
-		for _, name := range sortedKeys(sec.Entries) {
-			ct := b.EnvCiphertext(env, name)
-			if ct == nil {
-				res.Violations = append(res.Violations, fmt.Sprintf("%s/%s: unreadable (bad base64) entry", env, name))
-				continue
-			}
-			n, err := crypto.RecipientStanzaCount(ct)
-			if err != nil {
-				res.Violations = append(res.Violations, fmt.Sprintf("%s/%s: not a valid age ciphertext: %v", env, name, err))
-				continue
-			}
-			if n != 2 {
-				res.Violations = append(res.Violations, fmt.Sprintf("%s/%s: %d recipient stanzas, want 2 [human, cluster]", env, name, n))
-			}
+		checkStanzaCounts(b, env, sec, res)
+	}
+}
+
+// checkStanzaCounts asserts every entry in one env section decodes to a valid age
+// ciphertext with EXACTLY 2 recipient stanzas [human, cluster]. Shared by the v2
+// and normalized (v3/v4) checkers so the tripwire reads identically everywhere.
+func checkStanzaCounts(b *SealedBundle, env string, sec EnvSection, res *VerifyResult) {
+	for _, name := range sortedKeys(sec.Entries) {
+		ct := b.EnvCiphertext(env, name)
+		if ct == nil {
+			res.Violations = append(res.Violations, fmt.Sprintf("%s/%s: unreadable (bad base64) entry", env, name))
+			continue
+		}
+		n, err := crypto.RecipientStanzaCount(ct)
+		if err != nil {
+			res.Violations = append(res.Violations, fmt.Sprintf("%s/%s: not a valid age ciphertext: %v", env, name, err))
+			continue
+		}
+		if n != 2 {
+			res.Violations = append(res.Violations, fmt.Sprintf("%s/%s: %d recipient stanzas, want 2 [human, cluster]", env, name, n))
 		}
 	}
-
-	return res
 }
 
 // sortedKeys returns the sorted keys of any string-keyed map (deterministic
