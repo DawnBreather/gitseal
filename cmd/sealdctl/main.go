@@ -37,11 +37,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 
 	"filippo.io/age"
 
+	"github.com/dawnbreather/gitseal/internal/buildinfo"
 	"github.com/dawnbreather/gitseal/internal/client"
 	"github.com/dawnbreather/gitseal/internal/crypto"
 )
@@ -53,9 +55,13 @@ const (
 	defaultHost   = "gitlab.example.com"
 )
 
-// version is stamped at release time via -ldflags "-X main.version=...".
-// Defaults to "dev" for `go install` / source builds.
+// version is stamped at release time by goreleaser (`-X main.version={{.Version}}`);
+// a plain `go build` leaves it "dev". It is copied into internal/buildinfo so the
+// non-main packages (client notify, doctor, the unseal header) can read it without
+// an import cycle.
 var version = "dev"
+
+func init() { buildinfo.Version = version }
 
 func main() {
 	if len(os.Args) < 2 {
@@ -64,7 +70,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version", "--version", "-v":
-		fmt.Println("sealdctl", version)
+		cmdVersion()
 	case "seal":
 		cmdSeal(os.Args[2:])
 	case "reseal":
@@ -721,7 +727,6 @@ func cmdTree(args []string) {
 		fmt.Print(client.RenderTree(svc, b))
 	}
 }
-
 
 // cmdMigrateV4 re-seals v2/v3 bundles to v4, where the project PUBKEY
 // (recipient) is the embedded anti-splice discriminator instead of the numeric
@@ -2098,6 +2103,12 @@ func writeEnvFile(path string, order []string, secrets map[string]string) {
 // "SSH present, no PAT" is HEALTHY and must not read as broken: that is the state SSH
 // challenge-auth wants, and a diagnostic that cries wolf about it generates the next
 // support request.
+// cmdVersion prints the running build's version + toolchain/platform. The version
+// is "dev" for a local `go build` and the release tag for a goreleaser binary.
+func cmdVersion() {
+	fmt.Printf("sealdctl %s (%s %s/%s)\n", buildinfo.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+}
+
 func cmdDoctor() {
 	host := env("SEALD_HOST", defaultHost)
 	broker := env("SEALD_BROKER", defaultBroker)
@@ -2136,6 +2147,15 @@ func cmdDoctor() {
 		fmt.Printf("• no .seald/repo.yaml here (run from a sealed repo): %v\n", err)
 	}
 	fmt.Printf("• broker: %s\n", broker)
+	fmt.Printf("• sealdctl %s\n", buildinfo.Version)
+	// L1 notify: best-effort, never fatal, offline-tolerant. Compare the running
+	// build to the broker-advertised latest and nudge if older. Silent on a dev
+	// build, when up to date, or when the broker advertises nothing.
+	if latest, _, verr := client.FetchClientVersions(broker, client.DefaultSnapshotCachePath()); verr == nil {
+		if notice := client.UpdateNotice(buildinfo.Version, latest); notice != "" {
+			fmt.Printf("⚠ %s\n", notice)
+		}
+	}
 	if aerr != nil {
 		os.Exit(1)
 	}

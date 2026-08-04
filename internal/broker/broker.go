@@ -29,8 +29,13 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dawnbreather/gitseal/internal/buildinfo"
 	"github.com/dawnbreather/gitseal/internal/crypto"
 )
+
+// clientDownloadURL is named in the 426 Upgrade Required message so a blocked
+// developer knows where to get a current sealdctl.
+const clientDownloadURL = "https://github.com/DawnBreather/gitseal/releases/latest"
 
 // KeyStore holds per-repo age identities, keyed by project id — the resolved form
 // the unseal path consumes directly (: no KEK step). The identities come
@@ -57,6 +62,15 @@ type Broker struct {
 
 	Recipients    *RecipientRegistry // dynamic (project,env)→materializer recipient, controller-registered
 	RegisterToken string             // shared secret for POST /v1/recipient/register; "" = disabled
+
+	// MinClientVersion is the client-version floor (env SEALD_MIN_CLIENT_VERSION;
+	// "" = gate disabled). A sealdctl unseal below this is refused 426 Upgrade
+	// Required. A client that sends no X-Seald-Client-Version header (predates the
+	// feature) or an unparseable/dev version is ALLOWED — the gate fails open so
+	// enabling it is not a hard cutover. It is advertised to clients in the public
+	// snapshot (LatestClientVersion/MinClientVersion) for the notify path too.
+	MinClientVersion    string
+	LatestClientVersion string // advisory "please update to" shown by `doctor`; "" = none
 
 	// Peer fan-out: the recipient registry is per-pod in-memory soft
 	// state, but the broker runs >1 replica behind a Service. A controller POSTs a
@@ -163,6 +177,21 @@ func (b *Broker) HandleUnseal(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		b.deny(w, http.StatusMethodNotAllowed, 0, "method not allowed")
 		return
+	}
+
+	// --- version floor (L3) ---
+	// Refuse a sealdctl older than the configured floor with 426 Upgrade Required.
+	// Fails OPEN: no floor set, no version header (a client predating this feature),
+	// or a dev/unparseable version → allowed. So turning the floor on never locks
+	// out a client that cannot yet report its version.
+	if b.MinClientVersion != "" {
+		cv := r.Header.Get("X-Seald-Client-Version")
+		if buildinfo.Older(cv, b.MinClientVersion) {
+			b.deny(w, http.StatusUpgradeRequired, 0, fmt.Sprintf(
+				"sealdctl %s is older than the required %s — update: %s",
+				cv, b.MinClientVersion, clientDownloadURL))
+			return
+		}
 	}
 
 	var req unsealRequest

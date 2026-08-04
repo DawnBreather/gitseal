@@ -14,6 +14,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/dawnbreather/gitseal/internal/buildinfo"
 	"github.com/dawnbreather/gitseal/internal/crypto"
 )
 
@@ -229,6 +230,7 @@ func Unseal(brokerURL, token string, target UnsealTarget, name string, ciphertex
 	}
 	req.Header.Set("X-GitLab-Token", token)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Seald-Client-Version", buildinfo.Version) // L3 broker version floor
 	// CF Access service-token headers, if present in env (v1: optional).
 	if id := os.Getenv("SEALD_CF_CLIENT_ID"); id != "" {
 		req.Header.Set("CF-Access-Client-Id", id)

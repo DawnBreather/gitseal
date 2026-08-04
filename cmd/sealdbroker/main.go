@@ -123,6 +123,16 @@ func main() {
 		}
 	}
 
+	// Client-version awareness (both optional; unset → dormant). MIN enforces a
+	// 426 floor at unseal (fails open for headerless/dev clients); LATEST is the
+	// advisory "please update to" surfaced by `sealdctl doctor`. Both are also
+	// published in the public snapshot.
+	if mv := os.Getenv("SEALD_MIN_CLIENT_VERSION"); mv != "" {
+		b.MinClientVersion = mv
+		log.Info("client-version floor enabled", "min_client_version", mv)
+	}
+	b.LatestClientVersion = os.Getenv("SEALD_LATEST_CLIENT_VERSION")
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/unseal", b.HandleUnseal)
 	mux.HandleFunc("/v1/challenge", b.HandleChallenge)                  // SSH challenge nonce (Stage D)

@@ -101,6 +101,12 @@ func (r *Registry) User(fingerprint string) (int64, bool) {
 // contains ONLY project config — no private keys, no user registry.
 type RegistrySnapshot struct {
 	Projects map[string]ProjectEntry `json:"projects"`
+	// MinClientVersion / LatestClientVersion (omitempty) advertise the client-version
+	// floor + the current release so `sealdctl doctor` can nudge a stale client (L1);
+	// the floor is ENFORCED separately at unseal (L3). Both empty → dormant, and the
+	// snapshot shape is unchanged for older clients.
+	MinClientVersion    string `json:"min_client_version,omitempty"`
+	LatestClientVersion string `json:"latest_client_version,omitempty"`
 }
 
 // HandleRegistrySnapshot serves the public project snapshot (JWKS-style). It NEVER
@@ -141,6 +147,10 @@ func (b *Broker) HandleRegistrySnapshot(w http.ResponseWriter, r *http.Request) 
 			snap.Projects[pub] = entry
 		}
 	}
+	// Advertise the client-version floor + current release (L1 notify). omitempty
+	// keeps the snapshot byte-identical for older clients when both are unset.
+	snap.MinClientVersion = b.MinClientVersion
+	snap.LatestClientVersion = b.LatestClientVersion
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "public, max-age=300") // JWKS-style short cache
 	w.WriteHeader(http.StatusOK)

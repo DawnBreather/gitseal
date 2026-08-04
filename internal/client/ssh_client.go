@@ -13,6 +13,7 @@ import (
 
 	"net"
 
+	"github.com/dawnbreather/gitseal/internal/buildinfo"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
 )
@@ -149,6 +150,7 @@ func UnsealSSH(brokerURL string, signer *SSHSigner, target UnsealTarget, name st
 	req.Header.Set("X-Seald-Fingerprint", signer.Fingerprint())
 	req.Header.Set("X-Seald-Nonce", ch.Nonce)
 	req.Header.Set("X-Seald-Signature", sig)
+	req.Header.Set("X-Seald-Client-Version", buildinfo.Version) // L3 broker version floor
 	if id := os.Getenv("SEALD_CF_CLIENT_ID"); id != "" {
 		req.Header.Set("CF-Access-Client-Id", id)
 		req.Header.Set("CF-Access-Client-Secret", os.Getenv("SEALD_CF_CLIENT_SECRET"))

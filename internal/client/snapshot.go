@@ -25,6 +25,10 @@ import (
 // client sees one model regardless of the registry's on-disk generation.
 type registrySnapshot struct {
 	Projects map[string]RegistryProjectEntry `json:"projects"`
+	// Advertised client-version floor + current release. Both empty when the broker
+	// does not advertise them (feature dormant).
+	MinClientVersion    string `json:"min_client_version,omitempty"`
+	LatestClientVersion string `json:"latest_client_version,omitempty"`
 }
 
 // FetchProjectConfig resolves the operational RepoConfig for a project identified
