@@ -27,7 +27,8 @@ import (
 // the broker keystore Secret at run time); ownerPubkey (the repo recipient, the v4
 // discriminant + a recipient so the broker/human can still unseal); clusters +
 // envCluster (from repo.yaml, to pick each env's cluster recipient); signer (SSH
-// key for attribution). A v1 flat bundle is refused. Already-v4 is re-signed.
+// key for attribution). A v1 flat bundle is refused. An already-v4 bundle is a
+// no-op (carried verbatim), which makes migrate-v4 idempotent.
 func MigrateBundleToV4(path, humanIdentity, ownerPubkey string, clusters, envCluster map[string]string, signer *SSHSigner) (*MigrateResult, error) {
 	b, err := LoadBundle(path)
 	if err != nil {
@@ -39,6 +40,24 @@ func MigrateBundleToV4(path, humanIdentity, ownerPubkey string, clusters, envClu
 	if len(b.Envs) == 0 {
 		return nil, fmt.Errorf("migrate-v4: %s has no env sections", path)
 	}
+
+	// Already v4 → NO-OP. A v4 entry's AEAD envelope embeds the project PUBKEY, not a
+	// numeric project_id, so the v2/v3 decrypt path below ("no numeric project id in
+	// envelope") cannot read it — and there is nothing to migrate: it is already the
+	// target format. This is what makes `migrate-v4 --all` idempotent on a repo that
+	// is partway migrated (some bundles v4, some still v3), which is the common real
+	// state. We carry the file byte-for-byte (no re-sign — the existing v4 signatures
+	// are valid; re-signing would churn and needs a signer we may not want to require
+	// for a no-op).
+	if b.Version == BundleVersionV4 {
+		envs := make([]string, 0, len(b.Envs))
+		for env := range b.Envs {
+			envs = append(envs, env)
+		}
+		sort.Strings(envs)
+		return &MigrateResult{FromVersion: BundleVersionV4, EnvsSigned: envs}, nil
+	}
+
 	if ownerPubkey == "" || humanIdentity == "" {
 		return nil, fmt.Errorf("migrate-v4: ownerPubkey and humanIdentity are required")
 	}
@@ -70,6 +89,17 @@ func MigrateBundleToV4(path, humanIdentity, ownerPubkey string, clusters, envClu
 			ct := b.EnvCiphertext(env, name)
 			if ct == nil {
 				return nil, fmt.Errorf("migrate-v4: %s/%s unreadable (bad base64)", env, name)
+			}
+			// Sniff PER ENTRY, not by the bundle's version field. A bundle can be
+			// partially migrated — some entries (even some ENVS) already v4 while
+			// others are still v3 — and the file `version` cannot describe that. An
+			// entry already sealed to this pubkey (v4) is in the target format:
+			// carry it VERBATIM (no decrypt/re-seal → no nonce churn, and it works
+			// even if the per-env cluster recipient is unavailable). Otherwise it is
+			// a v2/v3 numeric envelope: decrypt with the human key and re-seal v4.
+			if _, _, err := crypto.UnsealVerifiedByKey(ct, []byte(humanIdentity), ownerPubkey); err == nil {
+				newEntries[name] = base64.StdEncoding.EncodeToString(ct) // already v4
+				continue
 			}
 			pt, minLevel, err := decryptForMigrate(ct, humanIdentity, b.ProjectID)
 			if err != nil {

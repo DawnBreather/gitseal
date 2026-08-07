@@ -137,6 +137,8 @@ glab auth login --hostname gitlab.example.com   # or: export GITLAB_TOKEN=glpat-
 exit code last. "SSH ✓, PAT ✗" is **healthy**, not broken — a token is optional and only
 used by `env list` and `seal`'s advisory level check.
 
+![doctor](docs/gif/doctor.gif)
+
 > **If `doctor` says "no GitLab token found" on macOS with a version before v0.1.2:**
 > glab writes its config to `~/Library/Application Support/glab-cli/`, not
 > `~/.config/glab-cli/`, and older builds probed only the latter. Worse, they resolved a
@@ -176,10 +178,16 @@ If `.seald/repo.yaml` is missing, ask your DevOps team to onboard the repo.
 > use the flat `--name` / `--from --out` mode ([Legacy flat mode](#legacy-flat-mode));
 > if you're unsure, `ls .sealed/` — `*.app.json` files mean per-service/per-env.
 
+> **Want to try these commands without a cluster?** `./demo/setup.sh` stands up a
+> local broker + a synthetic repo (no real secrets, fresh throwaway keys) and prints
+> how to drive it. Every GIF below is recorded against that demo by `./demo/record.sh`.
+
 ### Read a secret (`unseal` — broker-gated)
 
 `unseal` calls the broker with your GitLab PAT; the broker re-checks your live
 membership before decrypting, so revocation is instant.
+
+![unseal](docs/gif/unseal.gif)
 
 ```bash
 sealdctl unseal --svc auth --env prod                     # all of auth's keys for prod
@@ -211,6 +219,8 @@ sealdctl seal --svc auth --from auth.env          # fans out to ALL envs (prod/p
 git add .sealed/auth.app.json && git commit -m "auth secrets" && git push
 ```
 
+![seal](docs/gif/seal.gif)
+
 One paste → one ciphertext per env, each sealed to that env's cluster key (prod +
 preprod → the prod cluster; staging → the staging cluster — crypto-isolated).
 
@@ -220,6 +230,14 @@ write-authz gate in the DevOps guide):
 ```bash
 sealdctl seal --svc auth --env staging --from auth.env   # touches ONLY the staging section
 ```
+
+> **⚠️ `--from` is the WHOLE section, not a merge.** A scoped seal **replaces** that
+> env's key set with exactly the keys in the file — any key present in the section but
+> **absent from `--from` is dropped**. `sealdctl seal --svc auth --env prod --from two-keys.env`
+> on an 11-key prod section leaves prod with **2** keys. `seal` prints the add/keep/remove
+> diff (`- PRODUCTION`, `DEBUG (kept)`) so it's visible, but the safe rule is: **the
+> `--from` file must list every key that env should have.** To change one value without
+> re-supplying the rest, use `reseal --rotate <KEY>` (below), which edits in place.
 
 **A value that differs per env** — a small override file layered over the base:
 
@@ -238,6 +256,8 @@ absent first, then reseal. `reseal --rotate` does both in one step:
 sealdctl reseal --svc auth --rotate API_KEY --from auth.env   # strip API_KEY, then reseal fresh
 ```
 
+![reseal](docs/gif/reseal.gif)
+
 Adding a new key or removing one needs no ritual — the gotcha is **only** changing
 an existing key's value.
 
@@ -255,6 +275,40 @@ each secret, so it can't be bypassed by editing the file.
 > level is below the env's `env_min_level` (e.g. prod=40). You won't be able to
 > *unseal* it back if it's above your level. See the DevOps guide.
 
+### Inspect what's sealed (`tree`, `env`, `verify`)
+
+`tree` shows every service, env, and the **key NAMES** each holds (never values) plus
+who last signed the section — the fastest way to see the shape of a repo's secrets:
+
+```bash
+sealdctl tree              # all services
+sealdctl tree --svc auth   # one service
+```
+
+![tree](docs/gif/tree.gif)
+
+`env list` shows the environments the repo has, each env's cluster + required access
+level, and — if you have a GitLab token — whether **you** can seal to it:
+
+```bash
+sealdctl env list
+```
+
+![env](docs/gif/env.gif)
+
+`verify` structurally checks every bundle (offline). It is deprecation-aware, so it
+stays exit-0 in CI on a not-yet-migrated bundle; `--strict` makes a deprecated format
+a hard failure once your fleet is fully on v4:
+
+```bash
+sealdctl verify            # exit 0; warns on a deprecated (v1-v3) bundle
+sealdctl verify --strict   # non-zero on any non-v4 bundle
+```
+
+![verify](docs/gif/verify.gif)
+
+![verify --strict](docs/gif/verify-strict.gif)
+
 ### Legacy flat mode
 
 A single-environment repo can use the original flat form (one file per secret, or a
@@ -268,6 +322,29 @@ sealdctl unseal --name DATABASE_URL [--export | -- ./my-app]
 sealdctl seal --from prod.env --out .sealed/prod.json [--merge [--prune]]   # a whole .env → one bundle
 sealdctl unseal --bundle .sealed/prod.json --all [--format env|json] [--out .env]
 ```
+
+### Version & staying current
+
+```bash
+sealdctl version            # sealdctl v0.1.5 (go1.26.1 linux/amd64)
+sealdctl --version          # same (also -v)
+```
+
+![version](docs/gif/version.gif)
+
+There is **no silent auto-update** — the binary never rewrites itself. Instead the
+broker advertises the latest published client version, and `doctor` nudges you when
+your build is behind:
+
+```
+• sealdctl v0.1.3
+⚠ update available: v0.1.3 -> v0.1.5 (download: https://github.com/dawnbreather/gitseal/releases/latest)
+```
+
+The nudge is best-effort and offline-tolerant: silent on a dev build, when you're up
+to date, or when the broker is unreachable. A DevOps floor (`SEALD_MIN_CLIENT_VERSION`)
+can additionally make the broker refuse an `unseal` from a too-old client with a
+`426 Upgrade Required` — fail-open, so an unset floor never blocks anyone.
 
 ---
 
@@ -290,15 +367,34 @@ are **deprecated** and `verify` will tell you so.
 - `sealdctl verify --strict` — a deprecated format is a **hard violation** (exit
   non-zero). Use this once your fleet has cut over to v4.
 
-**Migrate a legacy bundle to v4:**
+**Migrate a legacy bundle to v4** (a one-time DevOps step — it needs the repo's
+**private** key, extracted from the broker keystore Secret, so it is not a plain
+developer command):
 
 ```bash
-sealdctl migrate-v4 --all          # per-env bundle (v2/v3) → v4, in place
-sealdctl seal --svc <name> ...     # a v1 flat bundle has no per-env sections: re-seal it
+sealdctl migrate-v4 --all  --human-key ./myproject.key.json      # every per-env bundle → v4 + collapse repo.yaml
+sealdctl migrate-v4 --svc auth --human-key ./myproject.key.json  # one service only (does NOT collapse repo.yaml)
+sealdctl seal --svc <name> ...                                   # a v1 flat bundle has no per-env sections: re-seal it
 ```
 
-`migrate-v4` preserves plaintext (it re-seals the same values), and `verify --strict`
-goes green once every bundle is v4.
+`migrate-v4 --all` does two things so the repo is actually *usable* on v4, not just
+re-encrypted:
+
+1. **re-seals every bundle** to v4 (decrypt with the repo key, re-encrypt to the same
+   `[human, cluster]` recipients embedding the project **pubkey**). Plaintext is
+   preserved byte-for-byte; per-env cluster isolation is preserved.
+2. **collapses `.seald/repo.yaml`** to the v4 shape (`recipient:` only), dropping the
+   legacy self-contained topology. This is not cosmetic: a self-contained repo.yaml
+   makes `seal`/`reseal` short-circuit the broker snapshot and refuse with *"this repo
+   has no per-env recipients in the registry snapshot"*. Collapsing it is what lets a
+   later `seal`/`reseal` emit v4 at all. It happens **only on `--all`** (a `--svc` run
+   leaves siblings on v3, which still need the legacy repo.yaml to migrate); `--no-collapse`
+   opts out.
+
+It is **safe to re-run**: an already-v4 bundle is a no-op (carried byte-for-byte, no
+nonce churn), and it sniffs **per entry**, so a partially-migrated bundle — some envs
+already v4, others still v3 — migrates cleanly. `verify --strict` goes green once every
+bundle is v4.
 
 ---
 

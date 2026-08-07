@@ -13,9 +13,10 @@ import (
 
 	"net"
 
-	"github.com/dawnbreather/gitseal/internal/buildinfo"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/agent"
+
+	"github.com/dawnbreather/gitseal/internal/buildinfo"
 )
 
 // SSHSigner is the minimal signing capability the SSH-auth unseal needs: sign the

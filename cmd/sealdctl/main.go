@@ -794,6 +794,25 @@ func cmdMigrateV4(args []string) {
 	if failed > 0 {
 		os.Exit(1)
 	}
+
+	// Collapse .seald/repo.yaml to the v4 canonical shape (`recipient:` only) — the
+	// second, indispensable half of the migration. migrate-v4 re-sealed the bundles;
+	// without this the file stays self-contained, ResolveRepoConfig keeps short-
+	// circuiting the snapshot fetch, EnvRecipient stays empty, and the very next
+	// seal/reseal is refused ("no per-env recipients …"). So a migrate-v4 that did
+	// not collapse leaves the repo stuck. Guarded on --all: collapsing is only sound
+	// once EVERY bundle is v4 (a --svc run leaves siblings v3, and a legacy repo.yaml
+	// is exactly what a v3 bundle still needs to migrate). --no-collapse opts out.
+	if flags["all"] == "true" && flags["no-collapse"] != "true" {
+		if err := client.CollapseRepoConfigToV4("."); err != nil {
+			fail("migrate-v4: bundles migrated but collapsing .seald/repo.yaml failed: %v\n"+
+				"  the repo is mid-migration — fix repo.yaml by hand (recipient: only) or re-run.", err)
+		}
+		fmt.Println("migrate-v4: collapsed .seald/repo.yaml to the v4 canonical shape (recipient: only)")
+	} else if flags["all"] != "true" {
+		fmt.Fprintln(os.Stderr, "note: migrated one service; .seald/repo.yaml left legacy (other bundles may still be v3).\n"+
+			"      run `migrate-v4 --all` to migrate every bundle AND collapse repo.yaml, which is what unblocks seal/reseal.")
+	}
 }
 
 // cmdMigrateEnv re-seals v4 bundles from per-CLUSTER recipients to per-ENV
