@@ -1905,6 +1905,9 @@ func emitUnsealed(flags map[string]string, rest []string, broker string, target 
 
 	multi := forceMulti || len(names) > 1
 	format := flags["format"] // env|json|yaml for multi-secret output
+	if flags["json"] == "true" {
+		format = "json"
+	}
 
 	switch {
 	case len(rest) > 0: // inject mode: run child with the secret(s) in env
